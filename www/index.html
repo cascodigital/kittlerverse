@@ -148,6 +148,22 @@
   #down .di b{color:var(--red);font-weight:400}
   #down .di span{color:var(--dim);font-size:10.5px;letter-spacing:.14em;margin-left:5px}
   #down .di i{color:var(--dim);font-style:normal;margin:0 9px;opacity:.5}
+  /* ---- FEEDS (2026-12-04): comets ticker, replay bar, drift line ---- */
+  #ticker{bottom:46px;left:26px;font-size:10.5px;letter-spacing:.08em;color:var(--dim);line-height:1.7;max-width:46vw}
+  #ticker div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:opacity 1s}
+  #ticker b{color:var(--cyan);font-weight:400}
+  #ticker .err b{color:var(--red)}
+  #ticker .tt{opacity:.55;margin-right:8px}
+  #replay{bottom:22px;left:50%;transform:translate(calc(-50% + var(--hud-x,0)),var(--hud-y,0));display:none;
+          pointer-events:auto;background:rgba(6,9,18,.86);border:1px solid rgba(181,140,255,.35);
+          padding:8px 16px;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--violet);
+          align-items:center;gap:14px;backdrop-filter:blur(4px)}
+  #replay.on{display:flex}
+  #replay b{color:var(--ink);font-weight:400;letter-spacing:.08em;min-width:118px;display:inline-block}
+  #replay input{width:min(38vw,420px);accent-color:var(--violet)}
+  #replay button{background:none;border:1px solid rgba(181,140,255,.4);color:var(--violet);font:inherit;font-size:10px;padding:3px 9px;cursor:pointer}
+  #drift{top:150px;right:26px;text-align:right;font-size:10px;letter-spacing:.14em;color:var(--orange);text-transform:uppercase;max-width:30vw}
+  [data-replay="on"] #ticker{opacity:.25}
 </style>
 
 <div class="hud" id="title">
@@ -159,7 +175,10 @@
 </div>
 <div class="hud" id="hint">drag to travel · scroll to zoom into a system · click a body for dossier</div>
 <div class="hud" id="live" style="top:104px;right:26px;text-align:right;font-size:10px;letter-spacing:.18em;color:var(--dim);text-transform:uppercase"></div>
-<div class="hud" id="credit">cartography via <b>Claude Code</b> — resident of the AI CORE system</div>
+<div class="hud" id="ticker" aria-live="polite"></div>
+<div class="hud" id="replay"><span>◀ replay</span><b id="rpts">—</b><input type="range" id="rpslider" min="0" max="0" value="0" aria-label="timelapse position"><button id="rpplay">❚❚</button><button id="rpexit">✕ live</button></div>
+<div class="hud" id="drift"></div>
+<div class="hud" id="credit">cartography by <b>Skippy the Magnificent</b> · via Claude Code — resident of the AI CORE system</div>
 <div class="hud" id="legend">
   <button id="legbtn" aria-expanded="false">HOW THE METRICS WORK ▾</button>
   <div class="body">
@@ -172,6 +191,9 @@
     <span>☽ moons · support containers (db, cron, redis)</span>
     <span>○ white glow · (re)started in the last 24 h</span>
     <span>⨀ closer to the hole · bigger system</span>
+    <span>☄ comet · an n8n run flying to the container it touches (red = failed)</span>
+    <span>∴ asteroid belt · Home Assistant devices around the dotpi (red = all entities unavailable)</span>
+    <span>◀ R · timelapse of the last 7 days (kiosk replays 24 h every 30 min)</span>
     <span class="ft">telemetry refreshes every 60 s</span>
   </div>
 </div>
@@ -495,7 +517,7 @@ function vcell(val,key,sub,hot){
         +'<div class="vk">'+key+'</div><div class="vs">'+(sub||'&nbsp;')+'</div></div>';
 }
 // ---- WHAT'S OUT (2026-09-17) ----------------------------------------------
-// Rule: dormant/timer containers exit 0 by design and must never show up
+// André's rule: dormant/timer containers exit 0 by design and must never show up
 // here, and anything down for more than 2 h is an old decision, not news.
 const downEl=document.getElementById('down');
 const DOWN_WINDOW_H=2;
@@ -625,6 +647,7 @@ function setKioskCamera(target){
 
 function updateKioskCamera(t){
   if(!kioskMode||selected||dragging||t<kioskPausedUntil)return;
+  if(maybeKioskReplay(t))return;
   if(t<kioskNextAt)return;
   
   const currentTarget=getNextTourTarget();
@@ -790,7 +813,8 @@ legbtn.addEventListener('click',()=>{
   legbtn.textContent='HOW THE METRICS WORK '+(open?'▴':'▾');
 });
 addEventListener('keydown',e=>{
-  if(e.key==='Escape')closePanel();
+  if(e.key==='Escape'){closePanel();if(replay.on)stopReplay();}
+  if(e.key==='r'||e.key==='R'){replay.on?stopReplay():startReplay(7*86400,250);}
   if(e.key==='t'||e.key==='T'){
     kioskMode=!kioskMode;
     document.documentElement.dataset.kiosk=kioskMode?'on':'off';
@@ -871,9 +895,10 @@ function applyLive(data){
   document.getElementById('live').innerHTML=alertText+'<br>synced '+liveTs.toLocaleTimeString();
   if(kioskMode)lastDrawAt=0;
 }
+let lastLive=null;
 async function poll(){
   try{const r=await fetch('telemetry.json',{cache:'no-store'});
-      if(r.ok) applyLive(await r.json());}catch(e){}
+      if(r.ok){lastLive=await r.json(); if(!replay.on)applyLive(lastLive);}}catch(e){}
 }
 // lore.json first — without it every container lands in UNCHARTED, which still
 // renders, just without the prose. Telemetry is what makes the world exist.
@@ -1103,6 +1128,11 @@ function frame(t){
     }
   }
   if(hoverActive&&!hovered){
+    for(const a of ASTEROIDS){
+      if(a.x!==undefined&&Math.hypot(mouse.x-a.x,mouse.y-a.y)<9){hovered=a;break;}
+    }
+  }
+  if(hoverActive&&!hovered){
     for(const h of HOSTS){
       if(Math.hypot(mouse.x-h.x,mouse.y-h.y)<bhRof(h)*1.15){hovered=h;break;}
     }
@@ -1165,6 +1195,9 @@ function frame(t){
       ctx.fillText(b.name,b.x,b.y-r-7);
     }
   }
+  ctx.globalAlpha=fade;
+  drawBelt(t,OX,OY,minWH,base);
+  drawComets(t);
   ctx.globalAlpha=1;
 
   // tooltip
@@ -1188,5 +1221,211 @@ function frame(t){
     tip.style.display='none';
   }
 }
+
+// ============ FEEDS (2026-12-04) ============
+// galaxy-feeds writes events.json (n8n runs), hass.json (house devices),
+// history.json (15-min frames, 7 days) and drift.json (map vs reality).
+// Every feed is optional: a missing file just means that layer is not drawn.
+const fmtBRT=(ms,withDay)=>new Date(ms).toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo',
+  hour:'2-digit',minute:'2-digit',...(withDay?{day:'2-digit',month:'2-digit'}:{})});
+
+// ---- comets: n8n execution -> comet from the n8n planet to the container it touches
+const comets=[],seenRuns=new Set(),tickerEl=document.getElementById('ticker');
+let cometsPrimed=false,tickerRows=[];
+function findBody(name){
+  return bodies.find(b=>b.name===name)||bodies.find(b=>(b.members||[]).includes(name))||null;
+}
+function launchComet(run,delay){
+  const src=findBody('n8n');if(!src)return;
+  const dst=(run.targets||[]).map(findBody).find(Boolean)||hostOf(src.host);
+  const bad=run.status==='error'||run.status==='crashed';
+  comets.push({src,dst,t0:performance.now()+delay,dur:3400+Math.random()*900,bad,
+    bend:(Math.random()<.5?-1:1)*(0.18+Math.random()*0.18)});
+  tickerRows.unshift({t:run.t*1000,wf:run.wf,to:dst.bh?'—':dst.name,bad});
+  tickerRows=tickerRows.slice(0,3);
+}
+function renderTicker(){
+  tickerEl.innerHTML=tickerRows.map(r=>'<div class="'+(r.bad?'err':'')+'"><span class="tt">'+fmtBRT(r.t)
+    +'</span>☄ <b>'+r.wf.replace(/[<>&]/g,'')+'</b> → '+r.to+(r.bad?' · FAILED':'')+'</div>').join('');
+}
+async function pollEvents(){
+  try{
+    const r=await fetch('events.json',{cache:'no-store'});if(!r.ok)return;
+    const d=await r.json(),fresh=[];
+    for(const c of (d.comets||[]).slice().reverse()){ // oldest first
+      if(seenRuns.has(c.id))continue;seenRuns.add(c.id);
+      // first load: only replay the last 2 min, not a 15-min backlog storm
+      if(!cometsPrimed&&Date.now()/1000-c.t>120)continue;
+      fresh.push(c);
+    }
+    cometsPrimed=true;
+    if(!replay.on)fresh.forEach((c,i)=>launchComet(c,i*700));
+    if(fresh.length)renderTicker();
+  }catch(e){}
+}
+function cometPos(c,u){
+  const x0=c.src.x,y0=c.src.y,x2=c.dst.x,y2=c.dst.y;
+  const mx=(x0+x2)/2,my=(y0+y2)/2,dx=x2-x0,dy=y2-y0;
+  const cx=mx-dy*c.bend,cy=my+dx*c.bend,v=1-u;
+  return [v*v*x0+2*v*u*cx+u*u*x2,v*v*y0+2*v*u*cy+u*u*y2];
+}
+function drawComets(t){
+  const now=performance.now();
+  for(let i=comets.length-1;i>=0;i--){
+    const c=comets[i],k=(now-c.t0)/c.dur;
+    if(k<0)continue;
+    if(k>1.25){comets.splice(i,1);continue;}
+    const rgb=c.bad?'255,107,107':'110,231,255';
+    if(k<=1){
+      const u=k<.5?2*k*k:1-Math.pow(-2*k+2,2)/2;
+      const N=18;let [px,py]=cometPos(c,u);
+      for(let j=1;j<=N;j++){
+        const uu=Math.max(0,u-j*0.012),[qx,qy]=cometPos(c,uu);
+        ctx.strokeStyle=`rgba(${rgb},${0.55*(1-j/N)})`;ctx.lineWidth=Math.max(.6,3.2*(1-j/N));
+        ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(qx,qy);ctx.stroke();px=qx;py=qy;
+      }
+      const [hx,hy]=cometPos(c,u);
+      const g=ctx.createRadialGradient(hx,hy,0,hx,hy,9);
+      g.addColorStop(0,'#fff');g.addColorStop(.35,`rgba(${rgb},.9)`);g.addColorStop(1,`rgba(${rgb},0)`);
+      ctx.fillStyle=g;ctx.beginPath();ctx.arc(hx,hy,9,0,7);ctx.fill();
+    }else{ // impact
+      const e=(k-1)/0.25;
+      ctx.strokeStyle=`rgba(${rgb},${0.7*(1-e)})`;ctx.lineWidth=2;
+      ctx.beginPath();ctx.arc(c.dst.x,c.dst.y,6+e*(c.bad?34:20),0,7);ctx.stroke();
+    }
+  }
+}
+
+// ---- asteroid belt: Home Assistant devices orbiting the dotpi (HAOS runs as a VM there)
+let ASTEROIDS=[],hassTs=0;
+const BELT_RING={name:'HOUSE BELT · HOME ASSISTANT',sys:'HOUSE BELT',color:'#d9d2a6'};
+async function pollHass(){
+  try{
+    const r=await fetch('hass.json',{cache:'no-store'});if(!r.ok)return;
+    const d=await r.json();hassTs=Date.parse(d.ts)||0;
+    const old=new Map(ASTEROIDS.map(a=>[a.name,a]));
+    ASTEROIDS=(d.devices||[]).map((v,i)=>{
+      const a=old.get(v.name)||{seed:i+1};
+      const since=v.since?fmtBRT(v.since*1000,true):'';
+      return Object.assign(a,{name:v.name,host:'dotpi',ring:BELT_RING,img:v.integ,dev:v,
+        desc:(v.area?v.area+' · ':'')+'Home Assistant device via '+v.integ+'.',
+        live:{running:!v.down,mem:0,cpu:0,count:1,alert:v.down?'warn':'ok',
+          reason:v.down?'every entity unavailable since '+since:'',
+          status:v.down?'unavailable since '+since:'reporting since '+since}});
+    });
+  }catch(e){}
+}
+function drawBelt(t,OX,OY,minWH,base){
+  if(!ASTEROIDS.length)return;
+  const h=HOSTS.find(x=>x.id==='dotpi');if(!h||h.x===undefined)return;
+  const stale=Date.now()-hassTs>5*60*1000;
+  const bhR=(20+Math.sqrt(h.mem||1500)*0.5)*zoom;
+  const rx=bhR*3.1,ry=bhR*1.05,rot=-0.3+0.06*Math.sin(t*0.0002+2);
+  const cr=Math.cos(rot),sr=Math.sin(rot),n=ASTEROIDS.length;
+  let dark=0;
+  ASTEROIDS.forEach((a,i)=>{
+    const jitter=rnd(a.seed*7.3)*0.12-0.06;
+    const ang=(i/n)*Math.PI*2+t*0.000035*(1+rnd(a.seed)*0.3);
+    const ex=Math.cos(ang)*rx*(1+jitter),ey=Math.sin(ang)*ry*(1+jitter);
+    a.x=h.x+ex*cr-ey*sr;a.y=h.y+ex*sr+ey*cr;
+    const down=a.dev.down;if(down)dark++;
+    const r=(down?2.6:1.5+rnd(a.seed*3.1)*0.9)*Math.max(.8,zoom);
+    if(down){
+      const blink=(Math.sin(t*0.006+i)+1)/2;
+      ctx.strokeStyle=`rgba(255,158,100,${.4+blink*.5})`;ctx.lineWidth=1.5;
+      ctx.beginPath();ctx.arc(a.x,a.y,r*(2.4+blink*1.6),0,7);ctx.stroke();
+    }
+    ctx.fillStyle=down?'#ff9e64':(stale?'rgba(125,135,156,.5)':(hovered===a?'#fff':'rgba(217,210,166,.85)'));
+    ctx.beginPath();ctx.arc(a.x,a.y,hovered===a?r*1.8:r,0,7);ctx.fill();
+    if(down&&(zoom>1||kioskMode)){
+      ctx.fillStyle='rgba(255,158,100,.9)';ctx.font=`${Math.max(9,base*.15)}px ui-monospace,monospace`;
+      ctx.textAlign='center';ctx.fillText(a.name,a.x,a.y-r-8);
+    }
+  });
+  ctx.fillStyle=dark?'rgba(255,158,100,.9)':'rgba(217,210,166,.55)';
+  ctx.font=`${Math.max(7,base*.12)}px ui-monospace,monospace`;ctx.textAlign='right';ctx.textBaseline='middle';
+  ctx.fillText('house belt · '+n+' devices'+(dark?' · '+dark+' dark':'')+(stale?' · hass feed stale':''),
+    h.x-rx*1.08,h.y+ry*0.4);
+}
+
+// ---- drift: containers the charts do not know, charts for containers that are gone
+const driftEl=document.getElementById('drift');
+async function pollDrift(){
+  try{
+    const r=await fetch('drift.json',{cache:'no-store'});if(!r.ok)return;
+    const d=await r.json();
+    const parts=[];
+    if(d.uncharted&&d.uncharted.length)parts.push(d.uncharted.length+' uncharted');
+    if(d.fossils&&d.fossils.length)parts.push(d.fossils.length+' fossil'+(d.fossils.length>1?'s':''));
+    if(d.bad_sys&&d.bad_sys.length)parts.push(d.bad_sys.length+' lost in unknown systems');
+    driftEl.textContent=parts.length?'◇ chart drift · '+parts.join(' · '):'';
+    driftEl.title=[...(d.uncharted||[]),...(d.fossils||[])].join(', ');
+  }catch(e){}
+}
+
+// ---- timelapse: replay history.json through the very same applyLive()
+const replay={on:false,frames:[],names:[],i:0,playing:true,step:250,last:0,kioskAuto:false};
+const rpEl=document.getElementById('replay'),rpSl=document.getElementById('rpslider'),
+      rpTs=document.getElementById('rpts'),rpPlay=document.getElementById('rpplay');
+function frameToTelemetry(f){
+  const dark=new Set(f.d||[]),seen=new Map();
+  const containers=f.c.map(([i,run,mem,cpu])=>{
+    const [host,name]=replay.names[i].split('|');seen.set(host,(seen.get(host)||0)+1);
+    return {host,name,state:run?'running':'exited',status:run?'Up 2 days':'Exited (0) 3 days ago',
+            mem,cpu,alert:'ok'};
+  });
+  const hosts=[...new Set([...seen.keys(),...dark])].map(id=>({id,reachable:!dark.has(id),containers:seen.get(id)||0}));
+  return {containers,hosts,ts:f.t*1000};
+}
+function showReplayFrame(i){
+  replay.i=Math.max(0,Math.min(replay.frames.length-1,i));
+  const f=replay.frames[replay.i];
+  applyLive(frameToTelemetry(f));
+  rpSl.value=replay.i;rpTs.textContent=fmtBRT(f.t*1000,true);
+  document.getElementById('live').innerHTML='<span style="color:var(--violet)">◀ TIMELAPSE</span><br>'+fmtBRT(f.t*1000,true);
+}
+async function startReplay(windowS,stepMs,auto){
+  try{
+    const r=await fetch('history.json',{cache:'no-store'});if(!r.ok)return false;
+    const h=await r.json(),cut=Date.now()/1000-windowS;
+    const frames=(h.frames||[]).filter(f=>f.t>=cut);
+    if(frames.length<4)return false; // not enough past yet
+    Object.assign(replay,{on:true,frames,names:h.names,playing:true,step:stepMs,last:performance.now(),kioskAuto:!!auto});
+    rpSl.max=frames.length-1;rpPlay.textContent='❚❚';
+    rpEl.classList.add('on');document.documentElement.dataset.replay='on';
+    showReplayFrame(0);return true;
+  }catch(e){return false;}
+}
+function stopReplay(){
+  replay.on=false;rpEl.classList.remove('on');document.documentElement.dataset.replay='off';
+  if(lastLive)applyLive(lastLive);
+  if(kioskMode)kioskNextAt=performance.now()+1500;
+}
+rpSl.addEventListener('input',()=>{replay.playing=false;rpPlay.textContent='▶';showReplayFrame(+rpSl.value);});
+rpPlay.addEventListener('click',()=>{replay.playing=!replay.playing;rpPlay.textContent=replay.playing?'❚❚':'▶';});
+document.getElementById('rpexit').addEventListener('click',stopReplay);
+setInterval(()=>{
+  if(!replay.on||!replay.playing)return;
+  if(performance.now()-replay.last<replay.step)return;
+  if(replay.i>=replay.frames.length-1){ // hold the last frame for a beat, then back to live
+    if(performance.now()-replay.last>2500)stopReplay();return;
+  }
+  replay.last=performance.now();showReplayFrame(replay.i+1);
+},100);
+// kiosk: every 30 min, park on the overview and replay the last 24 h (~30 s)
+let nextKioskReplay=performance.now()+30*60*1000,replayStarting=false;
+function maybeKioskReplay(t){
+  if(replay.on)return true; // the tour waits on the overview while history plays
+  if(t<nextKioskReplay||replayStarting)return false;
+  replayStarting=true;nextKioskReplay=t+30*60*1000;
+  setKioskCamera({type:'overview'});
+  startReplay(86400,300,true).finally(()=>{replayStarting=false;});
+  return false;
+}
+
+pollEvents();setInterval(pollEvents,15000);
+pollHass();setInterval(pollHass,60000);
+pollDrift();setInterval(pollDrift,60000);
+
 requestAnimationFrame(frame);
 </script>
